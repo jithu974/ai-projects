@@ -19,6 +19,8 @@ import type { VectorSearchUseCase } from '../application/vector-search.js';
 import { createSearchRoutes } from './routes/search.routes.js';
 import { createAskRoutes } from './routes/ask.routes.js';
 import type { AskQuestionUseCase } from '../application/ask-question.js';
+import type { RetrievalBenchmarkService } from '../retrieval/benchmark.js';
+import type { IRetriever } from '../domain/rag.js';
 
 export interface ServerDependencies {
   config: AppConfig;
@@ -26,6 +28,8 @@ export interface ServerDependencies {
   ingestUseCase?: IngestDocumentUseCase | undefined;
   vectorSearchUseCase?: Pick<VectorSearchUseCase, 'execute'> | undefined;
   askQuestionUseCase?: AskQuestionUseCase | undefined;
+  benchmarkService?: RetrievalBenchmarkService | undefined;
+  advancedRetriever?: IRetriever | undefined;
 }
 
 const MULTIPART_CLIENT_ERROR_MAP: Record<string, { statusCode: number; code: string }> = {
@@ -45,6 +49,8 @@ export function buildServer({
   ingestUseCase,
   vectorSearchUseCase,
   askQuestionUseCase,
+  benchmarkService,
+  advancedRetriever,
 }: ServerDependencies): FastifyInstance {
   const loggerOptions = buildLoggerOptions(config);
   const app = Fastify({
@@ -134,7 +140,7 @@ export function buildServer({
   }
 
   if (vectorSearchUseCase) {
-    app.register(createSearchRoutes(vectorSearchUseCase), { prefix: '/api/v1' });
+    app.register(createSearchRoutes({ vectorSearchUseCase, advancedRetriever, benchmarkService }), { prefix: '/api/v1' });
   }
 
   if (askQuestionUseCase) {

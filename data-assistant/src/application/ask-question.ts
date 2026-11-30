@@ -1,6 +1,7 @@
 import type { ChunkContentType } from '../domain/chunk.js';
 import type { SupportedMimeType } from '../domain/document.js';
 import type { AskQuestionResult, IRetriever } from '../domain/rag.js';
+import type { ConversationTurn, RetrievalFeatureFlags } from '../domain/retrieval.js';
 import type { ContextBuilder } from '../generation/context-builder.js';
 import {
   INSUFFICIENT_EVIDENCE_SENTINEL,
@@ -29,6 +30,8 @@ export interface AskQuestionRequest {
   documentIds?: readonly string[] | undefined;
   mimeTypes?: readonly SupportedMimeType[] | undefined;
   chunkTypes?: readonly ChunkContentType[] | undefined;
+  retrieval?: RetrievalFeatureFlags | undefined;
+  conversationHistory?: readonly ConversationTurn[] | undefined;
   includeDebug?: boolean | undefined;
 }
 
@@ -61,7 +64,7 @@ export class AskQuestionUseCase {
     const mimeTypes = input.filters?.mimeTypes ?? input.mimeTypes;
     const chunkTypes = input.filters?.chunkTypes ?? input.chunkTypes;
 
-    // Step 1: Retrieve tenant-scoped active chunks above similarity threshold
+    // Step 1: Execute configured retrieval pipeline (dense / keyword / hybrid / auto + enhancement)
     const retrievalStart = performance.now();
     const retrieval = await this.retriever.execute({
       tenantId: input.tenantId,
@@ -71,6 +74,8 @@ export class AskQuestionUseCase {
       documentIds,
       mimeTypes,
       chunkTypes,
+      retrieval: input.retrieval,
+      conversationHistory: input.conversationHistory,
     });
     const retrievalMs = Math.round(performance.now() - retrievalStart);
 
@@ -102,6 +107,7 @@ export class AskQuestionUseCase {
                 retrievedChunks: [],
                 droppedChunksCount: 0,
                 contextTokens: 0,
+                ...(retrieval.trace ? { retrievalTrace: retrieval.trace } : {}),
               },
             }
           : {}),
@@ -185,6 +191,7 @@ export class AskQuestionUseCase {
               retrievedChunks: retrieval.results,
               droppedChunksCount: builtContext.droppedChunksCount,
               contextTokens: builtContext.totalContextTokens,
+              ...(retrieval.trace ? { retrievalTrace: retrieval.trace } : {}),
             },
           }
         : {}),

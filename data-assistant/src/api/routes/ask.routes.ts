@@ -18,6 +18,26 @@ const askBodySchema = z.object({
       chunkTypes: z.array(z.enum(['text', 'table', 'list', 'code'])).optional(),
     })
     .optional(),
+  retrieval: z
+    .object({
+      strategy: z.enum(['dense', 'keyword', 'hybrid', 'auto']).optional(),
+      fusionMethod: z.enum(['rrf', 'weighted']).optional(),
+      rrfK: z.number().int().min(1).max(200).optional(),
+      denseWeight: z.number().min(0).max(1).optional(),
+      keywordWeight: z.number().min(0).max(1).optional(),
+      queryEnhancement: z.enum(['none', 'rewrite', 'expand', 'multi_query', 'hyde']).optional(),
+      parentDocumentRetrieval: z.boolean().optional(),
+    })
+    .optional(),
+  conversationHistory: z
+    .array(
+      z.object({
+        role: z.enum(['user', 'assistant']),
+        content: z.string().trim().min(1).max(2000),
+      }),
+    )
+    .max(10)
+    .optional(),
   includeDebug: z.boolean().optional(),
 });
 
@@ -32,13 +52,24 @@ export function createAskRoutes(askQuestionUseCase: AskQuestionUseCase): Fastify
         },
       },
       async (request) => {
-        const { question, topK, scoreThreshold, filters, includeDebug } = request.body;
+        const {
+          question,
+          topK,
+          scoreThreshold,
+          filters,
+          retrieval,
+          conversationHistory,
+          includeDebug,
+        } = request.body;
+
         return askQuestionUseCase.execute({
           tenantId: request.headers['x-tenant-id'],
           question,
           topK,
           scoreThreshold,
           filters,
+          retrieval,
+          conversationHistory,
           includeDebug,
         });
       },

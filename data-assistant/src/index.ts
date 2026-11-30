@@ -19,6 +19,11 @@ import { createLlmProvider } from './infrastructure/llm/llm-factory.js';
 import { LlmService } from './infrastructure/llm/llm.service.js';
 import { ContextBuilder } from './generation/context-builder.js';
 import { PromptBuilder } from './generation/prompt-builder.js';
+import { PostgresKeywordRetriever } from './retrieval/keyword-retriever.js';
+import { QueryRouter } from './retrieval/query-router.js';
+import { QueryEnhancer } from './retrieval/query-enhancer.js';
+import { AdvancedRetriever } from './retrieval/advanced-retriever.js';
+import { RetrievalBenchmarkService } from './retrieval/benchmark.js';
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -36,6 +41,11 @@ async function main(): Promise<void> {
   // 3 Zero-cost deterministic embedding service + Qdrant Cloud Free Tier
   const embeddingProvider = createEmbeddingProvider(config);
   const embeddingCache = new RedisEmbeddingCache(redis.client);
+  const embeddingService = new EmbeddingService(embeddingProvider, embeddingCache, {
+    batchSize: config.EMBEDDING_BATCH_SIZE,
+    maxRetries: config.EMBEDDING_MAX_RETRIES,
+    cacheTtlSeconds: config.EMBEDDING_CACHE_TTL_SEC,
+  });
   const vectorStore = new QdrantVectorStore(
     qdrant.client,
     config.QDRANT_COLLECTION_ALIAS,
@@ -57,6 +67,35 @@ async function main(): Promise<void> {
   const contextBuilder = new ContextBuilder(tokenizer);
   const promptBuilder = new PromptBuilder();
 
+  // 5. Phase 6: Advanced Retrieval (Dense + Postgres BM25 + RRF + Query Enhancement + Parent Hydration)
+  const vectorSearchUseCase = new VectorSearchUseCase(
+    embeddingService,
+    vectorStore,
+    postgres.db,
+  );
+  const keywordRetriever = new PostgresKeywordRetriever(postgres.db);
+  const queryRouter = new QueryRouter();
+  const queryEnhancer = new QueryEnhancer(llmService, config.RETRIEVAL_MULTI_QUERY_COUNT);
+
+  const advancedRetriever = new AdvancedRetriever(
+    vectorSearchUseCase,
+    keywordRetriever,
+    queryRouter,
+    queryEnhancer,
+    postgres.db,
+    {
+      strategy: config.RETRIEVAL_STRATEGY,
+      fusionMethod: config.RETRIEVAL_FUSION_METHOD,
+      rrfK: config.RETRIEVAL_RRF_K,
+      denseWeight: config.RETRIEVAL_DENSE_WEIGHT,
+      keywordWeight: config.RETRIEVAL_KEYWORD_WEIGHT,
+      candidateMultiplier: config.RETRIEVAL_CANDIDATE_MULTIPLIER,
+      queryEnhancement: config.RETRIEVAL_QUERY_ENHANCEMENT,
+      parentDocumentEnabled: config.RETRIEVAL_PARENT_DOCUMENT_ENABLED,
+    },
+  );
+  const benchmarkService = new RetrievalBenchmarkService(advancedRetriever);
+
   // 5. Application use cases
   const maxUploadBytes = config.MAX_UPLOAD_SIZE_MB * 1024 * 1024;
   const ingestUseCase = new IngestDocumentUseCase(
@@ -68,21 +107,8 @@ async function main(): Promise<void> {
     config,
   );
 
-  // Build server first so we can share structured logger with services/worker
-  let vectorSearchUseCase!: VectorSearchUseCase;
-  const embeddingService = new EmbeddingService(
-    embeddingProvider,
-    embeddingCache,
-    {
-      batchSize: config.EMBEDDING_BATCH_SIZE,
-      maxRetries: config.EMBEDDING_MAX_RETRIES,
-      cacheTtlSeconds: config.EMBEDDING_CACHE_TTL_SEC,
-    },
-  );
-  vectorSearchUseCase = new VectorSearchUseCase(embeddingService, vectorStore, postgres.db);
-
   const askQuestionUseCase = new AskQuestionUseCase(
-    vectorSearchUseCase,
+    advancedRetriever,
     contextBuilder,
     promptBuilder,
     llmService,
@@ -103,6 +129,8 @@ async function main(): Promise<void> {
     ingestUseCase,
     vectorSearchUseCase,
     askQuestionUseCase,
+    benchmarkService,
+    advancedRetriever,
   };
   const app = buildServer(serverDependencies);
 
@@ -138,6 +166,7 @@ async function main(): Promise<void> {
       await worker.close();
       await ingestionQueue.close();
       await Promise.allSettled([postgres.close(), redis.close()]);
+      app.log.info('All connections and workers closed cleanly');
       process.exit(0);
     } catch (err) {
       app.log.error({ err }, 'Error during shutdown');

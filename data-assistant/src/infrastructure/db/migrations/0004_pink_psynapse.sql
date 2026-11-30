@@ -1,0 +1,1 @@
+CREATE INDEX "idx_chunks_fts_contextual" ON "chunks" USING gin (to_tsvector('english', "contextual_content"));

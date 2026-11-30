@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm';
 import {
   pgTable,
   text,
@@ -135,5 +136,10 @@ export const chunks = pgTable(
     index('idx_chunks_tenant_doc').on(table.tenantId, table.documentId),
     index('idx_chunks_version').on(table.versionId),
     index('idx_chunks_parent').on(table.parentChunkId),
+    // Phase 6: PostgreSQL Full-Text Search GIN index over contextual content (doc + headings + body)
+    index('idx_chunks_fts_contextual').using(
+      'gin',
+      sql`to_tsvector('english', ${table.contextualContent})`,
+    ),
   ],
 );

@@ -1,6 +1,11 @@
 import type { ChunkContentType } from './chunk.js';
 import type { SupportedMimeType } from './document.js';
 import type { LlmTokenUsage } from './llm.js';
+import type {
+  ConversationTurn,
+  RetrievalFeatureFlags,
+  RetrievalTrace,
+} from './retrieval.js';
 
 export interface RetrievedChunk {
   chunkId: string;
@@ -14,6 +19,11 @@ export interface RetrievedChunk {
   headingPath: string[];
   chunkType: string;
   content: string;
+  parentChunkId?: string | null | undefined;
+  matchedFrom?: ('dense' | 'keyword')[] | undefined;
+  denseScore?: number | undefined;
+  keywordScore?: number | undefined;
+  hydratedFromParent?: boolean | undefined;
 }
 
 export interface RetrievalQuery {
@@ -24,6 +34,8 @@ export interface RetrievalQuery {
   documentIds?: readonly string[] | undefined;
   mimeTypes?: readonly SupportedMimeType[] | undefined;
   chunkTypes?: readonly ChunkContentType[] | undefined;
+  retrieval?: RetrievalFeatureFlags | undefined;
+  conversationHistory?: readonly ConversationTurn[] | undefined;
 }
 
 export interface RetrievalResponse {
@@ -33,6 +45,7 @@ export interface RetrievalResponse {
   embeddingCacheHit: boolean;
   latencyMs: number;
   results: RetrievedChunk[];
+  trace?: RetrievalTrace | undefined;
 }
 
 export interface IRetriever {
@@ -40,7 +53,7 @@ export interface IRetriever {
 }
 
 export interface ContextSourceItem {
-  sourceLabel: string; // e.g. "S1", "S2"
+  sourceLabel: string;
   chunkId: string;
   documentId: string;
   documentTitle: string;
@@ -61,27 +74,13 @@ export interface BuiltContext {
 
 export type RagAbstentionReason = 'NO_RELEVANT_CONTEXT' | 'INSUFFICIENT_EVIDENCE';
 
-export interface AskQuestionInput {
-  tenantId: string;
-  question: string;
-  topK?: number | undefined;
-  scoreThreshold?: number | undefined;
-  filters?:
-    | {
-        documentIds?: readonly string[] | undefined;
-        mimeTypes?: readonly SupportedMimeType[] | undefined;
-        chunkTypes?: readonly ChunkContentType[] | undefined;
-      }
-    | undefined;
-  includeDebug?: boolean | undefined;
-}
-
 export interface RagDebugTrace {
   systemPrompt: string;
   userPrompt: string;
   retrievedChunks: RetrievedChunk[];
   droppedChunksCount: number;
   contextTokens: number;
+  retrievalTrace?: RetrievalTrace | undefined;
 }
 
 export interface AskQuestionResult {

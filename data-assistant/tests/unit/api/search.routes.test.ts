@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { buildServer } from '../../../src/api/server.js';
 import type { VectorSearchUseCase } from '../../../src/application/vector-search.js';
+import type { IRetriever } from '../../../src/domain/rag.js';
+import { RetrievalBenchmarkService } from '../../../src/retrieval/benchmark.js';
 import { loadConfig } from '../../../src/shared/config.js';
 
 const config = loadConfig({
@@ -47,6 +49,61 @@ describe('Vector search routes', () => {
         chunkTypes: undefined,
       },
     ]);
+
+    await app.close();
+  });
+
+  it('registers hybrid and benchmark routes under the API prefix', async () => {
+    const retriever: IRetriever = {
+      async execute(request) {
+        return {
+          query: request.query,
+          model: 'test-model',
+          dimensions: 2,
+          embeddingCacheHit: false,
+          latencyMs: 1,
+          results: [],
+        };
+      },
+    };
+    const app = buildServer({
+      config,
+      healthChecks: [],
+      vectorSearchUseCase: {
+        async execute(request) {
+          return {
+            query: request.query,
+            model: 'test-model',
+            dimensions: 2,
+            embeddingCacheHit: false,
+            latencyMs: 1,
+            results: [],
+          };
+        },
+      },
+      advancedRetriever: retriever,
+      benchmarkService: new RetrievalBenchmarkService(retriever),
+    });
+
+    const headers = { 'x-tenant-id': '11111111-1111-4111-8111-111111111111' };
+    const hybridResponse = await app.inject({
+      method: 'POST',
+      url: '/api/v1/search/hybrid',
+      headers,
+      payload: { query: 'HR-004 carryover', retrieval: { strategy: 'auto' } },
+    });
+    const benchmarkResponse = await app.inject({
+      method: 'POST',
+      url: '/api/v1/search/benchmark',
+      headers,
+      payload: {
+        cases: [{ id: 'exact-code', query: 'HR-004 carryover', expectedKeywords: ['HR-004'] }],
+      },
+    });
+
+    expect(hybridResponse.statusCode).toBe(200);
+    expect(benchmarkResponse.statusCode).toBe(200);
+    expect(benchmarkResponse.json().strategies).toHaveLength(5);
 
     await app.close();
   });

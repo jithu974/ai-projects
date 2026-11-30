@@ -29,6 +29,13 @@
       "when": 1795717913256,
       "tag": "0003_secret_silverclaw",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796040550476,
+      "tag": "0004_pink_psynapse",
+      "breakpoints": true
     }
   ]
 }

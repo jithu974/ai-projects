@@ -63,6 +63,19 @@ export const envSchema = z.object({
   RAG_MIN_SIMILARITY_SCORE: z.coerce.number().min(-1).max(1).default(0.15),
   RAG_MAX_CONTEXT_TOKENS: z.coerce.number().int().min(200).max(16_000).default(1800),
   RAG_EXPOSE_DEBUG_PROMPT: z.stringbool().default(true),
+
+  // Phase 6 — Advanced Retrieval Feature Flags
+  RETRIEVAL_STRATEGY: z.enum(['dense', 'keyword', 'hybrid', 'auto']).default('hybrid'),
+  RETRIEVAL_FUSION_METHOD: z.enum(['rrf', 'weighted']).default('rrf'),
+  RETRIEVAL_RRF_K: z.coerce.number().int().min(1).max(200).default(60),
+  RETRIEVAL_DENSE_WEIGHT: z.coerce.number().min(0).max(1).default(0.5),
+  RETRIEVAL_KEYWORD_WEIGHT: z.coerce.number().min(0).max(1).default(0.5),
+  RETRIEVAL_CANDIDATE_MULTIPLIER: z.coerce.number().int().min(1).max(10).default(4),
+  RETRIEVAL_QUERY_ENHANCEMENT: z
+    .enum(['none', 'rewrite', 'expand', 'multi_query', 'hyde'])
+    .default('none'),
+  RETRIEVAL_MULTI_QUERY_COUNT: z.coerce.number().int().min(2).max(5).default(3),
+  RETRIEVAL_PARENT_DOCUMENT_ENABLED: z.stringbool().default(true),
 });
 
 export type AppConfig = z.infer<typeof envSchema>;
