@@ -29,6 +29,21 @@ const askBodySchema = z.object({
       parentDocumentRetrieval: z.boolean().optional(),
     })
     .optional(),
+  rerank: z
+    .object({
+      enabled: z.boolean().optional(),
+      candidateTopK: z.number().int().min(5).max(50).optional(),
+      topN: z.number().int().min(1).max(15).optional(),
+      minScore: z.number().min(0).max(1).optional(),
+    })
+    .optional(),
+  context: z
+    .object({
+      ordering: z.enum(['lost_in_the_middle', 'score_desc']).optional(),
+      compressionEnabled: z.boolean().optional(),
+      maxContextTokens: z.number().int().min(200).max(8000).optional(),
+    })
+    .optional(),
   conversationHistory: z
     .array(
       z.object({
@@ -44,7 +59,7 @@ const askBodySchema = z.object({
 export function createAskRoutes(askQuestionUseCase: AskQuestionUseCase): FastifyPluginAsyncZod {
   return async (app) => {
     app.post(
-      '/ask',
+      '/api/v1/ask',
       {
         schema: {
           headers: askHeadersSchema,
@@ -58,6 +73,8 @@ export function createAskRoutes(askQuestionUseCase: AskQuestionUseCase): Fastify
           scoreThreshold,
           filters,
           retrieval,
+          rerank,
+          context,
           conversationHistory,
           includeDebug,
         } = request.body;
@@ -69,6 +86,8 @@ export function createAskRoutes(askQuestionUseCase: AskQuestionUseCase): Fastify
           scoreThreshold,
           filters,
           retrieval,
+          rerank,
+          context,
           conversationHistory,
           includeDebug,
         });

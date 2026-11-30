@@ -1,11 +1,16 @@
 import { buildServer } from './api/server.js';
+import { AskQuestionUseCase } from './application/ask-question.js';
 import { IngestDocumentUseCase } from './application/ingest-document.js';
 import { VectorSearchUseCase } from './application/vector-search.js';
+import { ContextBuilder } from './generation/context-builder.js';
+import { PromptBuilder } from './generation/prompt-builder.js';
 import { RedisClient } from './infrastructure/cache/redis.js';
 import { PostgresClient } from './infrastructure/db/client.js';
 import { RedisEmbeddingCache } from './infrastructure/embeddings/embedding-cache.js';
 import { EmbeddingService } from './infrastructure/embeddings/embedding.service.js';
 import { createEmbeddingProvider } from './infrastructure/embeddings/provider-factory.js';
+import { createLlmProvider } from './infrastructure/llm/llm-factory.js';
+import { LlmService } from './infrastructure/llm/llm.service.js';
 import { IngestionQueue, IngestionWorker } from './infrastructure/queue/ingestion.queue.js';
 import { LocalDiskObjectStorage } from './infrastructure/storage/local-disk-storage.js';
 import { QdrantVectorStore } from './infrastructure/vector/qdrant-vector-store.js';
@@ -13,32 +18,31 @@ import { QdrantVectorClient } from './infrastructure/vector/qdrant.js';
 import { ChunkerRegistry } from './ingestion/chunking/chunker-registry.js';
 import { Cl100kTokenizer } from './ingestion/chunking/tokenizer.js';
 import { ParserRegistry } from './ingestion/parsers/parser-registry.js';
-import { loadConfig } from './shared/config.js';
-import { AskQuestionUseCase } from './application/ask-question.js';
-import { createLlmProvider } from './infrastructure/llm/llm-factory.js';
-import { LlmService } from './infrastructure/llm/llm.service.js';
-import { ContextBuilder } from './generation/context-builder.js';
-import { PromptBuilder } from './generation/prompt-builder.js';
-import { PostgresKeywordRetriever } from './retrieval/keyword-retriever.js';
-import { QueryRouter } from './retrieval/query-router.js';
-import { QueryEnhancer } from './retrieval/query-enhancer.js';
 import { AdvancedRetriever } from './retrieval/advanced-retriever.js';
 import { RetrievalBenchmarkService } from './retrieval/benchmark.js';
+import { PostgresKeywordRetriever } from './retrieval/keyword-retriever.js';
+import { QueryEnhancer } from './retrieval/query-enhancer.js';
+import { QueryRouter } from './retrieval/query-router.js';
+import { createReranker } from './infrastructure/rerank/reranker-factory.js';
+import { RerankerService } from './infrastructure/rerank/reranker.service.js';
+import { loadConfig } from './shared/config.js';
 
 async function main(): Promise<void> {
   const config = loadConfig();
 
-  // Infrastructure adapters
+  // 1. Core infrastructure clients
   const postgres = new PostgresClient(config);
   const redis = new RedisClient(config);
   const qdrant = new QdrantVectorClient(config);
   const storage = new LocalDiskObjectStorage(config.UPLOAD_STORAGE_DIR);
+  const ingestionQueue = new IngestionQueue(config);
+
+  // 2. Parsing & chunking registries
   const parserRegistry = ParserRegistry.createDefault();
   const tokenizer = new Cl100kTokenizer(config.TOKENIZER_CACHE_SIZE);
   const chunkerRegistry = ChunkerRegistry.createDefault(tokenizer);
-  const ingestionQueue = new IngestionQueue(config);
 
-  // 3 Zero-cost deterministic embedding service + Qdrant Cloud Free Tier
+  // 3. Deterministic embedding pipeline & Qdrant Cloud Free Tier vector store
   const embeddingProvider = createEmbeddingProvider(config);
   const embeddingCache = new RedisEmbeddingCache(redis.client);
   const embeddingService = new EmbeddingService(embeddingProvider, embeddingCache, {
@@ -46,19 +50,19 @@ async function main(): Promise<void> {
     maxRetries: config.EMBEDDING_MAX_RETRIES,
     cacheTtlSeconds: config.EMBEDDING_CACHE_TTL_SEC,
   });
+
   const vectorStore = new QdrantVectorStore(
     qdrant.client,
     config.QDRANT_COLLECTION_ALIAS,
     config.QDRANT_COLLECTION_PREFIX,
   );
 
-  // Ensure Qdrant collection, tenant payload index, and live alias match configured dims (384)
   const physicalCollection = await vectorStore.ensureReady(
     embeddingProvider.modelName,
     embeddingProvider.dimensions,
   );
 
-  // 4. Free-tier LLM provider, context builder, and prompt builder (Phase 5)
+  // 4. Free-tier LLM service, context builder & prompt builder
   const llmProvider = createLlmProvider(config);
   const llmService = new LlmService(llmProvider, {
     timeoutMs: config.LLM_TIMEOUT_MS,
@@ -67,7 +71,7 @@ async function main(): Promise<void> {
   const contextBuilder = new ContextBuilder(tokenizer);
   const promptBuilder = new PromptBuilder();
 
-  // 5. Phase 6: Advanced Retrieval (Dense + Postgres BM25 + RRF + Query Enhancement + Parent Hydration)
+  // 5. Phase 6: Hybrid Retrieval (Dense + Postgres BM25 + RRF + Query Enhancement)
   const vectorSearchUseCase = new VectorSearchUseCase(
     embeddingService,
     vectorStore,
@@ -96,7 +100,15 @@ async function main(): Promise<void> {
   );
   const benchmarkService = new RetrievalBenchmarkService(advancedRetriever);
 
-  // 5. Application use cases
+  // 6. Phase 7: RerankerService (Cohere Trial | Jina Free | LLM | Lexical + Fallback)
+  const primaryReranker = createReranker(config, llmService);
+  const rerankerService = new RerankerService(primaryReranker, {
+    timeoutMs: config.RERANK_TIMEOUT_MS,
+    maxRetries: config.RERANK_MAX_RETRIES,
+    fallbackToLexical: config.RERANK_FALLBACK_TO_LEXICAL,
+  });
+
+  // 7. Application use cases (Two-Stage Retrieval -> Reranking -> Context Engineering -> LLM)
   const maxUploadBytes = config.MAX_UPLOAD_SIZE_MB * 1024 * 1024;
   const ingestUseCase = new IngestDocumentUseCase(
     postgres.db,
@@ -106,7 +118,6 @@ async function main(): Promise<void> {
     chunkerRegistry,
     config,
   );
-
   const askQuestionUseCase = new AskQuestionUseCase(
     advancedRetriever,
     contextBuilder,
@@ -118,33 +129,49 @@ async function main(): Promise<void> {
       maxContextTokens: config.RAG_MAX_CONTEXT_TOKENS,
       temperature: config.LLM_TEMPERATURE,
       maxOutputTokens: config.LLM_MAX_OUTPUT_TOKENS,
-      // Never expose raw retrieved prompts/chunks in production even if requested
       allowDebugExposure: config.NODE_ENV !== 'production' && config.RAG_EXPOSE_DEBUG_PROMPT,
+      rerankEnabled: config.RERANK_ENABLED,
+      rerankCandidateTopK: config.RERANK_CANDIDATE_TOP_K,
+      rerankTopN: config.RERANK_TOP_N,
+      rerankMinScore: config.RERANK_MIN_SCORE,
+      contextOrdering: config.CONTEXT_ORDERING,
+      contextCompressionEnabled: config.CONTEXT_COMPRESSION_ENABLED,
+      contextDedupJaccardThreshold: config.CONTEXT_DEDUP_JACCARD_THRESHOLD,
+      contextConflictDetectionEnabled: config.CONTEXT_CONFLICT_DETECTION_ENABLED,
     },
+    rerankerService,
   );
 
-  const serverDependencies = {
+  // 8. Fastify HTTP server
+  const app = buildServer({
     config,
     healthChecks: [postgres, redis, qdrant],
     ingestUseCase,
     vectorSearchUseCase,
-    askQuestionUseCase,
-    benchmarkService,
     advancedRetriever,
-  };
-  const app = buildServer(serverDependencies);
+    benchmarkService,
+    rerankerService,
+    contextBuilder,
+    askQuestionUseCase,
+  });
 
   app.log.info(
     {
-      provider: embeddingProvider.providerName,
-      model: embeddingProvider.modelName,
-      dimensions: embeddingProvider.dimensions,
+      embeddingModel: embeddingProvider.modelName,
       qdrantCollection: physicalCollection,
-      qdrantAlias: config.QDRANT_COLLECTION_ALIAS,
+      llmProvider: llmProvider.providerName,
+      llmModel: llmProvider.modelName,
+      retrievalStrategy: config.RETRIEVAL_STRATEGY,
+      rerankEnabled: config.RERANK_ENABLED,
+      rerankProvider: rerankerService.providerName,
+      rerankModel: rerankerService.modelName,
+      contextOrdering: config.CONTEXT_ORDERING,
+      contextCompression: config.CONTEXT_COMPRESSION_ENABLED,
     },
-    'Vector storage initialized',
+    'Data Assistant Two-Stage Reranking & Context Engineering pipeline initialized',
   );
 
+  // 9. Background BullMQ ingestion worker
   const worker = new IngestionWorker({
     config,
     db: postgres.db,
@@ -156,11 +183,13 @@ async function main(): Promise<void> {
     logger: app.log.child({ component: 'ingestion-worker' }),
   });
 
+  // 10. Ordered graceful shutdown
   let shuttingDown = false;
-  const shutdown = async (signal: string) => {
+  const shutdown = async (signal: string): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
     app.log.info({ signal }, 'Graceful shutdown initiated');
+
     try {
       await app.close();
       await worker.close();
@@ -169,7 +198,7 @@ async function main(): Promise<void> {
       app.log.info('All connections and workers closed cleanly');
       process.exit(0);
     } catch (err) {
-      app.log.error({ err }, 'Error during shutdown');
+      app.log.error({ err }, 'Error during graceful shutdown');
       process.exit(1);
     }
   };

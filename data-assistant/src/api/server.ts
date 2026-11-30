@@ -7,29 +7,33 @@ import {
   validatorCompiler,
   type ZodTypeProvider,
 } from 'fastify-type-provider-zod';
+import type { AskQuestionUseCase } from '../application/ask-question.js';
 import { CheckReadinessUseCase } from '../application/check-readiness.js';
-import type { IHealthCheckable } from '../domain/health.js';
-import { buildLoggerOptions } from '../observability/logger.js';
-import type { AppConfig } from '../shared/config.js';
-import { AppError } from '../shared/errors.js';
-import { createDocumentRoutes, type DocumentIngestUseCase } from './routes/document.routes.js';
-import { createHealthRoutes } from './routes/health.routes.js';
 import type { IngestDocumentUseCase } from '../application/ingest-document.js';
 import type { VectorSearchUseCase } from '../application/vector-search.js';
-import { createSearchRoutes } from './routes/search.routes.js';
-import { createAskRoutes } from './routes/ask.routes.js';
-import type { AskQuestionUseCase } from '../application/ask-question.js';
-import type { RetrievalBenchmarkService } from '../retrieval/benchmark.js';
+import type { IHealthCheckable } from '../domain/health.js';
 import type { IRetriever } from '../domain/rag.js';
+import type { ContextBuilder } from '../generation/context-builder.js';
+import { buildLoggerOptions } from '../observability/logger.js';
+import type { RetrievalBenchmarkService } from '../retrieval/benchmark.js';
+import type { RerankerService } from '../infrastructure/rerank/reranker.service.js';
+import type { AppConfig } from '../shared/config.js';
+import { AppError } from '../shared/errors.js';
+import { createAskRoutes } from './routes/ask.routes.js';
+import { createDocumentRoutes } from './routes/document.routes.js';
+import { createHealthRoutes } from './routes/health.routes.js';
+import { createSearchRoutes } from './routes/search.routes.js';
 
 export interface ServerDependencies {
   config: AppConfig;
   healthChecks: readonly IHealthCheckable[];
   ingestUseCase?: IngestDocumentUseCase | undefined;
-  vectorSearchUseCase?: Pick<VectorSearchUseCase, 'execute'> | undefined;
-  askQuestionUseCase?: AskQuestionUseCase | undefined;
-  benchmarkService?: RetrievalBenchmarkService | undefined;
+  vectorSearchUseCase?: VectorSearchUseCase | undefined;
   advancedRetriever?: IRetriever | undefined;
+  benchmarkService?: RetrievalBenchmarkService | undefined;
+  rerankerService?: RerankerService | undefined;
+  contextBuilder?: ContextBuilder | undefined;
+  askQuestionUseCase?: AskQuestionUseCase | undefined;
 }
 
 const MULTIPART_CLIENT_ERROR_MAP: Record<string, { statusCode: number; code: string }> = {
@@ -48,13 +52,14 @@ export function buildServer({
   healthChecks,
   ingestUseCase,
   vectorSearchUseCase,
-  askQuestionUseCase,
-  benchmarkService,
   advancedRetriever,
+  benchmarkService,
+  rerankerService,
+  contextBuilder,
+  askQuestionUseCase,
 }: ServerDependencies): FastifyInstance {
-  const loggerOptions = buildLoggerOptions(config);
   const app = Fastify({
-    ...(loggerOptions !== undefined ? { logger: loggerOptions } : {}),
+    logger: buildLoggerOptions(config) ?? false,
     genReqId: (req) => {
       const incoming = req.headers['x-request-id'];
       return typeof incoming === 'string' && incoming.length > 0 ? incoming : randomUUID();
@@ -64,7 +69,7 @@ export function buildServer({
   app.setValidatorCompiler(validatorCompiler);
   app.setSerializerCompiler(serializerCompiler);
 
-  // Streaming multipart upload limits enforced before buffering into RAM
+  // Enforce streaming upload caps before files buffer in RAM
   app.register(multipart, {
     limits: {
       files: 1,
@@ -73,7 +78,7 @@ export function buildServer({
     },
   });
 
-  // Propagate correlation ID on every response
+  // Propagate correlation ID on every HTTP response
   app.addHook('onSend', async (request, reply) => {
     reply.header('x-request-id', request.id);
   });
@@ -107,16 +112,18 @@ export function buildServer({
       });
     }
 
-    if (isFastifyError(err) && err.code in MULTIPART_CLIENT_ERROR_MAP) {
-      const mapped = MULTIPART_CLIENT_ERROR_MAP[err.code]!;
+    if (isFastifyError(err)) {
+      const mappedMultipart = MULTIPART_CLIENT_ERROR_MAP[err.code];
+      if (mappedMultipart) {
       request.log.warn({ err, code: err.code }, err.message);
-      return reply.status(mapped.statusCode).send({
+      return reply.status(mappedMultipart.statusCode).send({
         error: {
-          code: mapped.code,
+          code: mappedMultipart.code,
           message: err.message,
           requestId: request.id,
         },
       });
+      }
     }
 
     request.log.error({ err }, 'Unhandled exception');
@@ -140,11 +147,19 @@ export function buildServer({
   }
 
   if (vectorSearchUseCase) {
-    app.register(createSearchRoutes({ vectorSearchUseCase, advancedRetriever, benchmarkService }), { prefix: '/api/v1' });
+    app.register(
+      createSearchRoutes({
+        vectorSearchUseCase,
+        advancedRetriever,
+        benchmarkService,
+        rerankerService,
+        contextBuilder,
+      }),
+    );
   }
 
   if (askQuestionUseCase) {
-    app.register(createAskRoutes(askQuestionUseCase), { prefix: '/api/v1' });
+    app.register(createAskRoutes(askQuestionUseCase));
   }
 
   return app;

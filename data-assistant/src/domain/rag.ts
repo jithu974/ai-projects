@@ -2,6 +2,12 @@ import type { ChunkContentType } from './chunk.js';
 import type { SupportedMimeType } from './document.js';
 import type { LlmTokenUsage } from './llm.js';
 import type {
+  ContextConflict,
+  ContextOrderingStrategy,
+  RerankDelta,
+  RerankProviderName,
+} from './rerank.js';
+import type {
   ConversationTurn,
   RetrievalFeatureFlags,
   RetrievalTrace,
@@ -23,6 +29,8 @@ export interface RetrievedChunk {
   matchedFrom?: ('dense' | 'keyword')[] | undefined;
   denseScore?: number | undefined;
   keywordScore?: number | undefined;
+  rerankScore?: number | undefined;
+  originalRank?: number | undefined;
   hydratedFromParent?: boolean | undefined;
 }
 
@@ -61,7 +69,9 @@ export interface ContextSourceItem {
   pageEndNumber: number;
   headingPath: string[];
   score: number;
+  rerankScore?: number | undefined;
   tokenCount: number;
+  compressed: boolean;
   excerpt: string;
 }
 
@@ -69,18 +79,40 @@ export interface BuiltContext {
   formattedContext: string;
   sources: ContextSourceItem[];
   totalContextTokens: number;
+  rawTokensBeforeCompression: number;
+  tokensSavedByCompression: number;
   droppedChunksCount: number;
+  nearDuplicatesRemovedCount: number;
+  orderingStrategy: ContextOrderingStrategy;
+  conflicts: ContextConflict[];
 }
 
 export type RagAbstentionReason = 'NO_RELEVANT_CONTEXT' | 'INSUFFICIENT_EVIDENCE';
+
+export interface RerankSummary {
+  enabled: boolean;
+  provider: RerankProviderName | 'none';
+  model: string;
+  fallbackUsed: boolean;
+  inputCandidateCount: number;
+  outputCount: number;
+  filteredOutCount: number;
+  latencyMs: number;
+  estimatedCostUsd: number;
+  referenceProductionCostUsd: number;
+}
 
 export interface RagDebugTrace {
   systemPrompt: string;
   userPrompt: string;
   retrievedChunks: RetrievedChunk[];
   droppedChunksCount: number;
+  nearDuplicatesRemovedCount: number;
+  tokensSavedByCompression: number;
+  orderingStrategy: ContextOrderingStrategy;
   contextTokens: number;
   retrievalTrace?: RetrievalTrace | undefined;
+  rerankDeltas?: RerankDelta[] | undefined;
 }
 
 export interface AskQuestionResult {
@@ -90,6 +122,8 @@ export interface AskQuestionResult {
   abstained: boolean;
   abstentionReason: RagAbstentionReason | null;
   sources: ContextSourceItem[];
+  conflicts: ContextConflict[];
+  reranking: RerankSummary;
   model: {
     provider: string;
     name: string;
@@ -98,6 +132,8 @@ export interface AskQuestionResult {
   usage: LlmTokenUsage;
   timingsMs: {
     retrieval: number;
+    reranking: number;
+    contextEngineering: number;
     generation: number;
     total: number;
   };

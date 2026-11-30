@@ -76,6 +76,24 @@ export const envSchema = z.object({
     .default('none'),
   RETRIEVAL_MULTI_QUERY_COUNT: z.coerce.number().int().min(2).max(5).default(3),
   RETRIEVAL_PARENT_DOCUMENT_ENABLED: z.stringbool().default(true),
+
+  // Phase 7 — Reranking & Context Engineering (100% Free)
+  RERANK_ENABLED: z.stringbool().default(true),
+  RERANK_PROVIDER: z.enum(['cohere', 'jina', 'llm', 'lexical']).default('lexical'),
+  RERANK_MODEL: z.string().min(1).default('lexical-cross-feature-v1'),
+  COHERE_API_KEY: optionalNonEmptyString,
+  JINA_API_KEY: optionalNonEmptyString,
+  RERANK_CANDIDATE_TOP_K: z.coerce.number().int().min(5).max(100).default(30),
+  RERANK_TOP_N: z.coerce.number().int().min(1).max(20).default(6),
+  RERANK_MIN_SCORE: z.coerce.number().min(0).max(1).default(0.1),
+  RERANK_TIMEOUT_MS: z.coerce.number().int().min(1000).max(60_000).default(10_000),
+  RERANK_MAX_RETRIES: z.coerce.number().int().min(0).max(5).default(2),
+  RERANK_FALLBACK_TO_LEXICAL: z.stringbool().default(true),
+
+  CONTEXT_ORDERING: z.enum(['lost_in_the_middle', 'score_desc']).default('lost_in_the_middle'),
+  CONTEXT_COMPRESSION_ENABLED: z.stringbool().default(true),
+  CONTEXT_DEDUP_JACCARD_THRESHOLD: z.coerce.number().min(0.3).max(1).default(0.72),
+  CONTEXT_CONFLICT_DETECTION_ENABLED: z.stringbool().default(true),
 });
 
 export type AppConfig = z.infer<typeof envSchema>;

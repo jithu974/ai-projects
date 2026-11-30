@@ -3,7 +3,9 @@ import { z } from 'zod';
 import type { VectorSearchUseCase } from '../../application/vector-search.js';
 import { SUPPORTED_MIME_TYPES } from '../../domain/document.js';
 import type { IRetriever } from '../../domain/rag.js';
+import type { ContextBuilder } from '../../generation/context-builder.js';
 import type { RetrievalBenchmarkService } from '../../retrieval/benchmark.js';
+import type { RerankerService } from '../../infrastructure/rerank/reranker.service.js';
 
 const searchHeadersSchema = z.object({
   'x-tenant-id': z.uuid(),
@@ -39,6 +41,27 @@ const vectorSearchBodySchema = z.object({
   topK: z.number().int().min(1).max(50).default(5),
   scoreThreshold: z.number().min(-1).max(1).optional(),
   filters: filtersSchema,
+});
+
+const hybridSearchBodySchema = z.object({
+  query: z.string().trim().min(2).max(2000),
+  topK: z.number().int().min(1).max(50).default(5),
+  scoreThreshold: z.number().min(-1).max(1).optional(),
+  filters: filtersSchema,
+  retrieval: retrievalFlagsSchema,
+  conversationHistory: z.array(conversationTurnSchema).max(10).optional(),
+});
+
+const rerankCompareBodySchema = z.object({
+  query: z.string().trim().min(2).max(2000),
+  candidateTopK: z.number().int().min(5).max(50).default(30),
+  topN: z.number().int().min(1).max(15).default(6),
+  minScore: z.number().min(0).max(1).default(0.1),
+  maxContextTokens: z.number().int().min(200).max(8000).default(1800),
+  ordering: z.enum(['lost_in_the_middle', 'score_desc']).default('lost_in_the_middle'),
+  compressionEnabled: z.boolean().default(true),
+  filters: filtersSchema,
+  retrieval: retrievalFlagsSchema,
 });
 
 const benchmarkBodySchema = z.object({
@@ -78,26 +101,18 @@ const benchmarkBodySchema = z.object({
 });
 
 export interface SearchRouteDependencies {
-  vectorSearchUseCase: Pick<VectorSearchUseCase, 'execute'>;
+  vectorSearchUseCase: VectorSearchUseCase;
   advancedRetriever?: IRetriever | undefined;
   benchmarkService?: RetrievalBenchmarkService | undefined;
+  rerankerService?: RerankerService | undefined;
+  contextBuilder?: ContextBuilder | undefined;
 }
 
-const hybridSearchBodySchema = z.object({
-  query: z.string().trim().min(2).max(2000),
-  topK: z.number().int().min(1).max(50).default(5),
-  scoreThreshold: z.number().min(-1).max(1).optional(),
-  filters: filtersSchema,
-  retrieval: retrievalFlagsSchema,
-  conversationHistory: z.array(conversationTurnSchema).max(10).optional(),
-});
-
-export function createSearchRoutes(
-  deps: SearchRouteDependencies
-): FastifyPluginAsyncZod {
+export function createSearchRoutes(deps: SearchRouteDependencies): FastifyPluginAsyncZod {
   return async (app) => {
+    // Phase 4: Direct dense vector search endpoint
     app.post(
-      '/search/vector',
+      '/api/v1/search/vector',
       {
         schema: {
           headers: searchHeadersSchema,
@@ -117,11 +132,12 @@ export function createSearchRoutes(
         });
       },
     );
-// Phase 6: Configurable hybrid / keyword / routed / enhanced search endpoint
+
+    // Phase 6: Configurable hybrid / keyword / routed / enhanced search endpoint
     if (deps.advancedRetriever) {
       const retriever = deps.advancedRetriever;
       app.post(
-        '/search/hybrid',
+        '/api/v1/search/hybrid',
         {
           schema: {
             headers: searchHeadersSchema,
@@ -146,11 +162,102 @@ export function createSearchRoutes(
       );
     }
 
-    // Phase 6: Side-by-side retrieval strategy benchmark endpoint (HitRate@K, Recall@K, MRR, Latency)
+    // Phase 7: Before-vs-After Reranking & Context Engineering Inspector
+    if (deps.advancedRetriever && deps.rerankerService && deps.contextBuilder) {
+      const retriever = deps.advancedRetriever;
+      const reranker = deps.rerankerService;
+      const contextBuilder = deps.contextBuilder;
+
+      app.post(
+        '/api/v1/search/rerank-compare',
+        {
+          schema: {
+            headers: searchHeadersSchema,
+            body: rerankCompareBodySchema,
+          },
+        },
+        async (request) => {
+          const {
+            query,
+            candidateTopK,
+            topN,
+            minScore,
+            maxContextTokens,
+            ordering,
+            compressionEnabled,
+            filters,
+            retrieval,
+          } = request.body;
+
+          const stage1 = await retriever.execute({
+            tenantId: request.headers['x-tenant-id'],
+            query,
+            topK: candidateTopK,
+            documentIds: filters?.documentIds,
+            mimeTypes: filters?.mimeTypes,
+            chunkTypes: filters?.chunkTypes,
+            retrieval,
+          });
+
+          const stage2 = await reranker.rerank({
+            query,
+            candidates: stage1.results,
+            topN,
+            minScore,
+          });
+
+          const builtContext = contextBuilder.build(stage2.chunks, maxContextTokens, {
+            query,
+            ordering,
+            compressionEnabled,
+            detectConflicts: true,
+          });
+
+          return {
+            query,
+            stage1: {
+              latencyMs: stage1.latencyMs,
+              candidateCount: stage1.results.length,
+              topBeforeRerank: stage1.results.slice(0, topN).map((c, idx) => ({
+                rank: idx + 1,
+                chunkId: c.chunkId,
+                documentTitle: c.documentTitle,
+                pageNumber: c.pageNumber,
+                score: c.score,
+                excerpt: c.content.slice(0, 160),
+              })),
+            },
+            stage2: {
+              provider: stage2.provider,
+              model: stage2.model,
+              fallbackUsed: stage2.fallbackUsed,
+              latencyMs: stage2.latencyMs,
+              estimatedCostUsd: stage2.estimatedCostUsd,
+              referenceProductionCostUsd: stage2.referenceProductionCostUsd,
+              filteredOutCount: stage2.filteredOutCount,
+              deltas: stage2.deltas,
+            },
+            contextEngineering: {
+              orderingStrategy: builtContext.orderingStrategy,
+              finalChunkCount: builtContext.sources.length,
+              totalContextTokens: builtContext.totalContextTokens,
+              rawTokensBeforeCompression: builtContext.rawTokensBeforeCompression,
+              tokensSavedByCompression: builtContext.tokensSavedByCompression,
+              nearDuplicatesRemovedCount: builtContext.nearDuplicatesRemovedCount,
+              droppedChunksCount: builtContext.droppedChunksCount,
+              conflicts: builtContext.conflicts,
+              finalOrderedSources: builtContext.sources,
+            },
+          };
+        },
+      );
+    }
+
+    // Phase 6: Side-by-side retrieval strategy benchmark endpoint
     if (deps.benchmarkService) {
       const benchmark = deps.benchmarkService;
       app.post(
-        '/search/benchmark',
+        '/api/v1/search/benchmark',
         {
           schema: {
             headers: searchHeadersSchema,

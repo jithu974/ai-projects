@@ -1,6 +1,7 @@
 import type { ChunkContentType } from '../domain/chunk.js';
 import type { SupportedMimeType } from '../domain/document.js';
-import type { AskQuestionResult, IRetriever } from '../domain/rag.js';
+import type { AskQuestionResult, IRetriever, RerankSummary } from '../domain/rag.js';
+import type { ContextOrderingStrategy, RerankDelta } from '../domain/rerank.js';
 import type { ConversationTurn, RetrievalFeatureFlags } from '../domain/retrieval.js';
 import type { ContextBuilder } from '../generation/context-builder.js';
 import {
@@ -8,6 +9,7 @@ import {
   type PromptBuilder,
 } from '../generation/prompt-builder.js';
 import type { LlmService } from '../infrastructure/llm/llm.service.js';
+import type { RerankerService } from '../infrastructure/rerank/reranker.service.js';
 
 const NO_CONTEXT_MESSAGE =
   'I could not find relevant information in the uploaded company documents to answer this question.';
@@ -21,6 +23,19 @@ export interface AskQuestionFilters {
   chunkTypes?: readonly ChunkContentType[] | undefined;
 }
 
+export interface AskQuestionRerankOptions {
+  enabled?: boolean | undefined;
+  candidateTopK?: number | undefined;
+  topN?: number | undefined;
+  minScore?: number | undefined;
+}
+
+export interface AskQuestionContextOptions {
+  ordering?: ContextOrderingStrategy | undefined;
+  compressionEnabled?: boolean | undefined;
+  maxContextTokens?: number | undefined;
+}
+
 export interface AskQuestionRequest {
   tenantId: string;
   question: string;
@@ -31,6 +46,8 @@ export interface AskQuestionRequest {
   mimeTypes?: readonly SupportedMimeType[] | undefined;
   chunkTypes?: readonly ChunkContentType[] | undefined;
   retrieval?: RetrievalFeatureFlags | undefined;
+  rerank?: AskQuestionRerankOptions | undefined;
+  context?: AskQuestionContextOptions | undefined;
   conversationHistory?: readonly ConversationTurn[] | undefined;
   includeDebug?: boolean | undefined;
 }
@@ -42,6 +59,15 @@ export interface AskQuestionDefaults {
   temperature: number;
   maxOutputTokens: number;
   allowDebugExposure: boolean;
+  // Phase 7 optional defaults (keeps Phase 5 unit tests 100% backward compatible)
+  rerankEnabled?: boolean | undefined;
+  rerankCandidateTopK?: number | undefined;
+  rerankTopN?: number | undefined;
+  rerankMinScore?: number | undefined;
+  contextOrdering?: ContextOrderingStrategy | undefined;
+  contextCompressionEnabled?: boolean | undefined;
+  contextDedupJaccardThreshold?: number | undefined;
+  contextConflictDetectionEnabled?: boolean | undefined;
 }
 
 export class AskQuestionUseCase {
@@ -51,25 +77,54 @@ export class AskQuestionUseCase {
     private readonly promptBuilder: PromptBuilder,
     private readonly llmService: LlmService,
     private readonly defaults: AskQuestionDefaults,
+    private readonly rerankerService?: RerankerService | undefined,
   ) {}
 
   async execute(input: AskQuestionRequest): Promise<AskQuestionResult> {
     const totalStart = performance.now();
 
-    const topK = input.topK ?? this.defaults.defaultTopK;
+    const rerankEnabled =
+      Boolean(this.rerankerService) &&
+      (input.rerank?.enabled ?? this.defaults.rerankEnabled ?? false);
+
+    const finalChunkLimit = input.rerank?.topN ?? input.topK ?? this.defaults.rerankTopN ?? this.defaults.defaultTopK;
+    const stage1TopK = rerankEnabled
+      ? Math.max(
+          finalChunkLimit,
+          input.rerank?.candidateTopK ?? this.defaults.rerankCandidateTopK ?? 30,
+        )
+      : (input.topK ?? this.defaults.defaultTopK);
+
     const scoreThreshold = input.scoreThreshold ?? this.defaults.minSimilarityScore;
+    const maxContextTokens = input.context?.maxContextTokens ?? this.defaults.maxContextTokens;
+    const ordering = input.context?.ordering ?? this.defaults.contextOrdering ?? 'score_desc';
+    const compressionEnabled =
+      input.context?.compressionEnabled ?? this.defaults.contextCompressionEnabled ?? false;
     const shouldIncludeDebug = Boolean(input.includeDebug) && this.defaults.allowDebugExposure;
 
     const documentIds = input.filters?.documentIds ?? input.documentIds;
     const mimeTypes = input.filters?.mimeTypes ?? input.mimeTypes;
     const chunkTypes = input.filters?.chunkTypes ?? input.chunkTypes;
 
-    // Step 1: Execute configured retrieval pipeline (dense / keyword / hybrid / auto + enhancement)
+    const noRerankSummary: RerankSummary = {
+      enabled: false,
+      provider: 'none',
+      model: 'none',
+      fallbackUsed: false,
+      inputCandidateCount: 0,
+      outputCount: 0,
+      filteredOutCount: 0,
+      latencyMs: 0,
+      estimatedCostUsd: 0,
+      referenceProductionCostUsd: 0,
+    };
+
+    // Stage 1: Hybrid Candidate Retrieval (Top 30–50 when reranking, else Top-K)
     const retrievalStart = performance.now();
     const retrieval = await this.retriever.execute({
       tenantId: input.tenantId,
       query: input.question,
-      topK,
+      topK: stage1TopK,
       scoreThreshold,
       documentIds,
       mimeTypes,
@@ -79,7 +134,7 @@ export class AskQuestionUseCase {
     });
     const retrievalMs = Math.round(performance.now() - retrievalStart);
 
-    // Gate 1 (Pre-LLM Abstention): No relevant chunks found -> abstain without calling LLM
+    // Gate 1 (Pre-LLM Abstention): No candidates retrieved -> skip reranking & LLM
     if (retrieval.results.length === 0) {
       return {
         question: input.question,
@@ -88,6 +143,8 @@ export class AskQuestionUseCase {
         abstained: true,
         abstentionReason: 'NO_RELEVANT_CONTEXT',
         sources: [],
+        conflicts: [],
+        reranking: noRerankSummary,
         model: {
           provider: this.llmService.providerName,
           name: this.llmService.modelName,
@@ -96,6 +153,8 @@ export class AskQuestionUseCase {
         usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
         timingsMs: {
           retrieval: retrievalMs,
+          reranking: 0,
+          contextEngineering: 0,
           generation: 0,
           total: Math.round(performance.now() - totalStart),
         },
@@ -106,6 +165,9 @@ export class AskQuestionUseCase {
                 userPrompt: '',
                 retrievedChunks: [],
                 droppedChunksCount: 0,
+                nearDuplicatesRemovedCount: 0,
+                tokensSavedByCompression: 0,
+                orderingStrategy: ordering,
                 contextTokens: 0,
                 ...(retrieval.trace ? { retrievalTrace: retrieval.trace } : {}),
               },
@@ -114,11 +176,88 @@ export class AskQuestionUseCase {
       };
     }
 
-    // Step 2: Build token-budgeted, deduplicated context
-    const builtContext = this.contextBuilder.build(
-      retrieval.results,
-      this.defaults.maxContextTokens,
-    );
+    // Stage 2: Cross-Encoder / Free-Tier Reranking (30–50 candidates -> Top 5–10)
+    let workingChunks = retrieval.results;
+    let rerankSummary: RerankSummary = noRerankSummary;
+    let rerankDeltas: RerankDelta[] | undefined;
+
+    if (rerankEnabled && this.rerankerService) {
+      const rerankRes = await this.rerankerService.rerank({
+        query: input.question,
+        candidates: retrieval.results,
+        topN: finalChunkLimit,
+        minScore: input.rerank?.minScore ?? this.defaults.rerankMinScore ?? 0,
+      });
+
+      workingChunks = rerankRes.chunks;
+      rerankDeltas = rerankRes.deltas;
+      rerankSummary = {
+        enabled: true,
+        provider: rerankRes.provider,
+        model: rerankRes.model,
+        fallbackUsed: rerankRes.fallbackUsed,
+        inputCandidateCount: rerankRes.inputCandidateCount,
+        outputCount: rerankRes.outputCount,
+        filteredOutCount: rerankRes.filteredOutCount,
+        latencyMs: rerankRes.latencyMs,
+        estimatedCostUsd: rerankRes.estimatedCostUsd,
+        referenceProductionCostUsd: rerankRes.referenceProductionCostUsd,
+      };
+
+      // Gate 1b: All candidates filtered below reranker relevance floor -> abstain early
+      if (workingChunks.length === 0) {
+        return {
+          question: input.question,
+          answer: NO_CONTEXT_MESSAGE,
+          grounded: false,
+          abstained: true,
+          abstentionReason: 'NO_RELEVANT_CONTEXT',
+          sources: [],
+          conflicts: [],
+          reranking: rerankSummary,
+          model: {
+            provider: this.llmService.providerName,
+            name: this.llmService.modelName,
+            llmCalled: false,
+          },
+          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+          timingsMs: {
+            retrieval: retrievalMs,
+            reranking: rerankSummary.latencyMs,
+            contextEngineering: 0,
+            generation: 0,
+            total: Math.round(performance.now() - totalStart),
+          },
+          ...(shouldIncludeDebug
+            ? {
+                debug: {
+                  systemPrompt: '',
+                  userPrompt: '',
+                  retrievedChunks: [],
+                  droppedChunksCount: retrieval.results.length,
+                  nearDuplicatesRemovedCount: 0,
+                  tokensSavedByCompression: 0,
+                  orderingStrategy: ordering,
+                  contextTokens: 0,
+                  ...(retrieval.trace ? { retrievalTrace: retrieval.trace } : {}),
+                  ...(rerankDeltas ? { rerankDeltas } : {}),
+                },
+              }
+            : {}),
+        };
+      }
+    }
+
+    // Stage 3: Context Engineering (Dedup + Compression + Token Budget + Conflict Check + Ordering)
+    const contextStart = performance.now();
+    const builtContext = this.contextBuilder.build(workingChunks, maxContextTokens, {
+      query: input.question,
+      ordering,
+      compressionEnabled,
+      dedupJaccardThreshold: this.defaults.contextDedupJaccardThreshold,
+      detectConflicts: this.defaults.contextConflictDetectionEnabled ?? false,
+    });
+    const contextMs = Math.round(performance.now() - contextStart);
 
     if (builtContext.sources.length === 0) {
       return {
@@ -128,6 +267,8 @@ export class AskQuestionUseCase {
         abstained: true,
         abstentionReason: 'NO_RELEVANT_CONTEXT',
         sources: [],
+        conflicts: [],
+        reranking: rerankSummary,
         model: {
           provider: this.llmService.providerName,
           name: this.llmService.modelName,
@@ -136,19 +277,22 @@ export class AskQuestionUseCase {
         usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
         timingsMs: {
           retrieval: retrievalMs,
+          reranking: rerankSummary.latencyMs,
+          contextEngineering: contextMs,
           generation: 0,
           total: Math.round(performance.now() - totalStart),
         },
       };
     }
 
-    // Step 3: Construct strictly delimited grounded prompt
+    // Stage 4: Grounded Prompt Construction (includes conflict warnings if detected)
     const prompt = this.promptBuilder.buildGroundedQaPrompt({
       question: input.question,
       formattedContext: builtContext.formattedContext,
+      conflicts: builtContext.conflicts,
     });
 
-    // Step 4: Invoke free-tier LLM via resilient LlmService
+    // Stage 5: Free-Tier LLM Generation
     const generationStart = performance.now();
     const llmResponse = await this.llmService.generate({
       systemPrompt: prompt.systemPrompt,
@@ -172,6 +316,8 @@ export class AskQuestionUseCase {
       abstained: llmAbstained,
       abstentionReason: llmAbstained ? 'INSUFFICIENT_EVIDENCE' : null,
       sources: builtContext.sources,
+      conflicts: builtContext.conflicts,
+      reranking: rerankSummary,
       model: {
         provider: llmResponse.provider,
         name: llmResponse.model,
@@ -180,6 +326,8 @@ export class AskQuestionUseCase {
       usage: llmResponse.usage,
       timingsMs: {
         retrieval: retrievalMs,
+        reranking: rerankSummary.latencyMs,
+        contextEngineering: contextMs,
         generation: generationMs,
         total: Math.round(performance.now() - totalStart),
       },
@@ -188,10 +336,14 @@ export class AskQuestionUseCase {
             debug: {
               systemPrompt: prompt.systemPrompt,
               userPrompt: prompt.userPrompt,
-              retrievedChunks: retrieval.results,
+              retrievedChunks: workingChunks,
               droppedChunksCount: builtContext.droppedChunksCount,
+              nearDuplicatesRemovedCount: builtContext.nearDuplicatesRemovedCount,
+              tokensSavedByCompression: builtContext.tokensSavedByCompression,
+              orderingStrategy: builtContext.orderingStrategy,
               contextTokens: builtContext.totalContextTokens,
               ...(retrieval.trace ? { retrievalTrace: retrieval.trace } : {}),
+              ...(rerankDeltas ? { rerankDeltas } : {}),
             },
           }
         : {}),
